@@ -136,6 +136,36 @@ float localContrast(ivec2 gid, vec3 c0) {
     return max(d.r, max(d.g, d.b));
 }
 
+// A translucent overlay (dialog box, frame) changes with the background behind
+// it, so the identical-pixel test above misses it, and the block field gives its
+// thin text and borders the background vector. The shape of an edge survives
+// the translucency: a point whose gradient matches the other frame in place much
+// better than along the vector belongs to the overlay. Under a pixel of motion,
+// or with no clear winner, it is treated as moving, as before.
+const float kHudEdge = 0.06;
+const float kHudMargin = 0.05;
+
+float lumaAt(sampler2D tex, ivec2 p) {
+    p = clamp(p, ivec2(0), ivec2(pc.outSize) - 1);
+    return dot(texelFetch(tex, p, 0).rgb, vec3(0.299, 0.587, 0.114));
+}
+
+vec2 gradAt(sampler2D tex, ivec2 p) {
+    float l = lumaAt(tex, p);
+    return vec2(lumaAt(tex, p + ivec2(1, 0)) - l, lumaAt(tex, p + ivec2(0, 1)) - l);
+}
+
+// uv is taken from frame a; move (output pixels) is where that point would be
+// in frame b if it followed the vector.
+bool hudEdge(sampler2D a, sampler2D b, vec2 uv, vec2 move) {
+    ivec2 p = ivec2(floor(uv * pc.outSize));
+    vec2 ga = gradAt(a, p);
+    if (max(abs(ga.x), abs(ga.y)) < kHudEdge) return false;
+    float still = length(ga - gradAt(b, p));
+    float moved = length(ga - gradAt(b, p + ivec2(round(move))));
+    return still < 0.5 * moved && moved - still > kHudMargin;
+}
+
 bool isOverlay(ivec2 gid, vec2 fpos, vec2 v) {
     if (pixelChange(gid + ivec2( 1, 0)) > kOverlayChange ||
         pixelChange(gid + ivec2(-1, 0)) > kOverlayChange ||
@@ -192,10 +222,15 @@ void main() {
     if (pc.mode >= 2) f = pickVec(vpos, uv);
 
     vec2 vuv = f.rg / pc.fieldSize;
+    vec2 vOut = vuv * pc.outSize;
     vec2 pUv = uv - pc.t * vuv;
     vec2 cUv = uv + (1.0 - pc.t) * vuv;
     bool pIn = inside(pUv);
     bool cIn = inside(cUv);
+    if (hudEdge(curTex, prevTex, uv, -vOut)) {
+        imageStore(outImg, gid, vec4(hold, 1.0));
+        return;
+    }
     bool sharp = pc.mode >= 2 || (pc.mode == 1 && localContrast(gid, c0) >= kEdge);
     // Content entering or leaving the screen exists in one frame only.
     if (!pIn && !cIn) {
@@ -203,11 +238,13 @@ void main() {
         return;
     }
     if (!pIn) {
-        imageStore(outImg, gid, vec4(sampleMotion(curTex, cUv, sharp), 1.0));
+        bool hud = hudEdge(curTex, prevTex, cUv, -vOut);
+        imageStore(outImg, gid, vec4(hud ? hold : sampleMotion(curTex, cUv, sharp), 1.0));
         return;
     }
     if (!cIn) {
-        imageStore(outImg, gid, vec4(sampleMotion(prevTex, pUv, sharp), 1.0));
+        bool hud = hudEdge(prevTex, curTex, pUv, vOut);
+        imageStore(outImg, gid, vec4(hud ? hold : sampleMotion(prevTex, pUv, sharp), 1.0));
         return;
     }
 
@@ -215,6 +252,17 @@ void main() {
     vec3 c = sampleMotion(curTex,  cUv, sharp);
     vec3 d = abs(p - c);
     float diff = (d.r + d.g + d.b) * (1.0 / 3.0);
+    // A sample that lands on overlay text stays with the overlay; taking it
+    // here would drag that text along the background.
+    if (diff > pc.confLo) {
+        bool hudP = hudEdge(prevTex, curTex, pUv, vOut);
+        bool hudC = hudEdge(curTex, prevTex, cUv, -vOut);
+        if (hudP || hudC) {
+            vec3 pick = hudP && hudC ? hold : (hudP ? c : p);
+            imageStore(outImg, gid, vec4(pick, 1.0));
+            return;
+        }
+    }
     float conf = 1.0 - smoothstep(pc.confLo, pc.confHi, f.b);
     float agree = 1.0 - smoothstep(pc.confLo, pc.confHi * 1.5, diff);
     vec3 near = pc.t <= 0.5 ? p : c;
